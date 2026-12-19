@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "id": "gitlink",
+  "version": "${version}",
+  "name": "GitLink",
+  "description": "Syncs the mods, resource packs, shader packs and configs a server ships to its clients through a git remote repository.",
+  "authors": ["GitLink contributors"],
+  "contact": {
+    "homepage": "https://github.com/mc-gitlink/gitlink",
+    "sources": "https://github.com/mc-gitlink/gitlink"
+  },
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["dev.gitlink.GitLink"],
+    "client": ["dev.gitlink.client.GitLinkClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "~26.4",
+    "java": ">=25",
+    "fabric-api": ">=0.169.4"
+  },
+  "custom": {
+    "gitlink:protocolVersion": 1
+  }
+}

@@ -1,0 +1,70 @@
+plugins {
+	id 'net.fabricmc.fabric-loom' version "${loom_version}"
+	id 'maven-publish'
+}
+
+description = 'GitLink Fabric mod: one jar that runs on both the dedicated server and the client'
+
+base {
+	archivesName = project.archives_base_name
+}
+
+// Minecraft 26.4 needs Java 25; core/gui stay at 17 so the desktop client runs on older runtimes.
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = 25
+}
+
+java {
+	sourceCompatibility = JavaVersion.VERSION_25
+	targetCompatibility = JavaVersion.VERSION_25
+}
+
+loom {
+	splitEnvironmentSourceSets()
+
+	mods {
+		"gitlink" {
+			sourceSet sourceSets.main
+			sourceSet sourceSets.client
+		}
+	}
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:${minecraft_version}"
+	implementation "net.fabricmc:fabric-loader:${loader_version}"
+	implementation "net.fabricmc.fabric-api:fabric-api:${fabric_version}"
+
+	// Shared sync engine. Also nested inside the mod jar so the jar is self-contained.
+	implementation project(':core')
+	include project(':core')
+
+	// JGit needs these two; everything else it references (gson, slf4j, commons-codec) ships with Minecraft.
+	include("org.eclipse.jgit:org.eclipse.jgit:${jgit_version}") {
+		transitive = false
+	}
+	include("com.googlecode.javaewah:JavaEWAH:${javaewah_version}") {
+		transitive = false
+	}
+}
+
+processResources {
+	def version = project.version
+	inputs.property "version", version
+
+	filesMatching("fabric.mod.json") {
+		expand "version": version
+	}
+}
+
+jar {
+	inputs.property "version", project.version
+
+	from("LICENSE") {
+		rename { "${it}_${project.base.archivesName.get()}" }
+	}
+}
+
+tasks.withType(ProcessResources).configureEach {
+	duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}

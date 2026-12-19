@@ -1,0 +1,29 @@
+plugins {
+	id 'java-library'
+}
+
+description = 'GitLink core: manifest model, mod classification, JGit transport and sync engine (no Minecraft dependency)'
+
+dependencies {
+	// Pure-Java git implementation. Works identically on every Ubuntu release
+	// because it never shells out to the system git binary.
+	api "org.eclipse.jgit:org.eclipse.jgit:${project.jgit_version}"
+
+	// Provided by Minecraft at runtime; needed here only to compile.
+	compileOnly "com.google.code.gson:gson:${project.gson_version}"
+	compileOnly "org.slf4j:slf4j-api:${project.slf4j_version}"
+
+	testImplementation "com.google.code.gson:gson:${project.gson_version}"
+	testImplementation "org.slf4j:slf4j-simple:${project.slf4j_version}"
+	testImplementation platform('org.junit:junit-bom:5.11.4')
+	testImplementation 'org.junit.jupiter:junit-jupiter'
+	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.named('test') {
+	useJUnitPlatform()
+	testLogging {
+		events 'failed'
+		exceptionFormat 'full'
+	}
+}

@@ -1,0 +1,26 @@
+// Common configuration for every subproject. Project-specific plugins and
+// dependencies are declared in core/build.gradle and fabric/build.gradle.
+//
+// core and gui target Java 17 (what every Minecraft 1.18+ player already has); the Fabric
+// module raises it to 25 in its own build script because Minecraft 26.4 requires it.
+subprojects {
+	group = project.maven_group
+	version = project.mod_version
+
+	plugins.withId('java') {
+		repositories {
+			mavenCentral()
+		}
+
+		tasks.withType(JavaCompile).configureEach {
+			it.options.release = 17
+			it.options.encoding = 'UTF-8'
+		}
+
+		java {
+			sourceCompatibility = JavaVersion.VERSION_17
+			targetCompatibility = JavaVersion.VERSION_17
+			withSourcesJar()
+		}
+	}
+}

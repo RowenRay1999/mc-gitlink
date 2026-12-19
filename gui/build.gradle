@@ -1,0 +1,379 @@
+plugins {
+	id 'java'
+}
+
+description = 'GitLink GUI: standalone desktop client (Swing) that pulls a published repository into a game instance'
+
+dependencies {
+	// The same sync engine the in-game client mod uses.
+	implementation project(':core')
+
+	// Minecraft provides these at runtime for the mod; the standalone client has to bring them itself.
+	implementation "com.google.code.gson:gson:${project.gson_version}"
+	runtimeOnly "org.slf4j:slf4j-simple:${project.slf4j_version}"
+
+	testImplementation platform('org.junit:junit-bom:5.11.4')
+	testImplementation 'org.junit.jupiter:junit-jupiter'
+	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+ext.guiMainClass = 'dev.gitlink.gui.GitLinkGui'
+
+// LICENSE / NOTICE / about files of the bundled libraries
+ext.thirdPartyJarPattern = ~/(?i)^(META-INF\/)?(LICENSE|NOTICE|DEPENDENCIES)[^\/]*$|^(META-INF\/)?(about|edl-v10|epl-v20)\.html$|^META-INF\/(AL2\.0|LGPL2\.1)$/
+
+// Extracts the license texts of every runtime jar into build/third-party/<jar>/ so the fat jar
+// can carry them under META-INF/third-party/ (EPL/BSD/Apache notice requirements).
+abstract class ThirdPartyNoticesTask extends DefaultTask {
+	@InputFiles
+	abstract ConfigurableFileCollection getRuntimeJars()
+
+	@OutputDirectory
+	abstract DirectoryProperty getOutputDir()
+
+	@Input
+	String getPatternSource() { project.ext.thirdPartyJarPattern.pattern() }
+
+	@TaskAction
+	void run() {
+		def pattern = java.util.regex.Pattern.compile(patternSource, java.util.regex.Pattern.CASE_INSENSITIVE)
+		runtimeJars.filter { it.name.endsWith('.jar') }.sort { it.name }.each { File lib ->
+			new java.util.zip.ZipFile(lib).withCloseable { zip ->
+				zip.entries().findAll { !it.directory && pattern.matcher(it.name).matches() }.each { entry ->
+					def target = outputDir.file("${lib.name}/${entry.name}").get().asFile
+					target.parentFile.mkdirs()
+					zip.getInputStream(entry).withCloseable { java.nio.file.Files.copy(it, target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
+				}
+			}
+		}
+	}
+}
+
+tasks.register('thirdPartyNotices', ThirdPartyNoticesTask) {
+	runtimeJars = configurations.runtimeClasspath
+	outputDir = layout.buildDirectory.dir('third-party')
+}
+
+tasks.named('test') {
+	useJUnitPlatform()
+	testLogging {
+		events 'failed'
+		exceptionFormat 'full'
+	}
+}
+
+// One self-contained jar: core + JGit + JavaEWAH + gson + slf4j. Runs on any Java 17+ runtime,
+// and the release zip brings its own (see "bundled runtime" below).
+tasks.register('fatJar', Jar) {
+	group = 'build'
+	description = 'Builds the self-contained GUI client jar'
+	archiveFileName = "${project.gui_name}.jar"
+	duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+
+	manifest {
+		attributes 'Main-Class': project.ext.guiMainClass,
+				'Implementation-Title': project.description,
+				'Implementation-Version': project.version
+	}
+
+	from(sourceSets.main.output)
+	// declared explicitly: the zipTree()s are built lazily, which hides the producer (:core:jar) from Gradle
+	inputs.files configurations.runtimeClasspath
+	from {
+		configurations.runtimeClasspath.filter { it.name.endsWith('.jar') }.collect { zipTree(it) }
+	} {
+		// multi-release module descriptors and signatures are meaningless inside a fat jar;
+		// license texts are re-added per library below
+		exclude 'module-info.class', 'META-INF/versions/**', 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA'
+		exclude { details -> details.file.isDirectory() ? false : project.ext.thirdPartyJarPattern.matcher(details.relativePath.toString()).matches() }
+	}
+	from(tasks.named('thirdPartyNotices')) {
+		into 'META-INF/third-party'
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bundled Java runtime
+//
+// The release zip carries a trimmed JDK (jlink image of Eclipse Temurin 17, about 60 MB unpacked) in
+// runtime/ so players do not need Java on the machine at all. The JDK archives come from the Adoptium
+// API, are sha256 verified and cached in build/jdk. jlink has to run from a JDK of the same version as
+// the target, so a host-platform JDK 17 is fetched as well unless the target *is* the host platform.
+//
+//   ./gradlew :gui:build                             -> GitLink-<version>-windows-x64.zip (runtime included)
+//   ./gradlew :gui:build -PruntimeTarget=linux-x64   -> runtime for Linux x64 (also: mac-x64, mac-aarch64, ...)
+//   ./gradlew :gui:build -PruntimeTarget=none        -> GitLink-<version>.zip without runtime (needs Java 17+)
+ext.runtimeTarget = (findProperty('runtimeTarget') ?: 'windows-x64').toString()
+ext.runtimeBundled = ext.runtimeTarget != 'none'
+ext.runtimeJavaMajor = '17'
+// jdeps over the fat jar + what JGit/TLS need at runtime (EC crypto for GitHub, zip fs); jdk.localedata is
+// trimmed to en/zh by jlink --include-locales below
+ext.runtimeModules = ['java.desktop', 'java.management', 'java.naming', 'java.net.http', 'java.security.jgss',
+					  'java.sql', 'java.xml', 'jdk.crypto.ec', 'jdk.crypto.cryptoki', 'jdk.localedata',
+					  'jdk.unsupported', 'jdk.zipfs'].join(',')
+final def currentOs = System.getProperty('os.name').toLowerCase()
+final def currentArch = System.getProperty('os.arch')
+ext.runtimeHostPlatform = "${currentOs.contains('win') ? 'windows' : currentOs.contains('mac') ? 'mac' : 'linux'}-" +
+		(currentArch in ['amd64', 'x86_64'] ? 'x64' : currentArch in ['aarch64', 'arm64'] ? 'aarch64' : currentArch)
+
+// Adoptium ships Windows JDKs as .zip and the others as .tar.gz; cached under build/jdk.
+ext.jdkArchive = { String platform ->
+	layout.buildDirectory.file("jdk/temurin-${ext.runtimeJavaMajor}-${platform}.${platform.startsWith('windows') ? 'zip' : 'tar.gz'}")
+}
+
+/** Downloads the Temurin JDK archive for one platform (Adoptium "latest GA" API, sha256 verified) unless cached. */
+abstract class DownloadJdkTask extends DefaultTask {
+	@Input
+	abstract Property<String> getJavaMajor()
+	@Input
+	abstract Property<String> getPlatform()   // <os>-<arch> in Adoptium naming, e.g. windows-x64 / mac-aarch64
+	@OutputFile
+	abstract RegularFileProperty getArchive()
+
+	@TaskAction
+	void run() {
+		File zip = archive.get().asFile
+		if (zip.exists()) {
+			return
+		}
+		zip.parentFile.mkdirs()
+		final def (osName, arch) = platform.get().split('-', 2) as List
+		final String api = "https://api.adoptium.net/v3/assets/latest/${javaMajor.get()}/hotspot" +
+				"?os=${osName}&architecture=${arch}&image_type=jdk&vendor=eclipse&project=jdk"
+		final def meta = new groovy.json.JsonSlurper().parseText(DownloadJdkTask.fetch(api))[0].binary.package
+		logger.lifecycle("Downloading ${meta.name} (${((meta.size as long) / 1048576l) as int} MB) for ${platform.get()}")
+		final File part = new File(zip.path + '.part')
+		part.withOutputStream { out -> java.net.URI.create(meta.link as String).toURL().openStream().withStream { out << it } }
+		final String actual = DownloadJdkTask.sha256(part)
+		if (actual != meta.checksum) {
+			part.delete()
+			throw new GradleException("Checksum mismatch for ${meta.name}: expected ${meta.checksum}, got ${actual}")
+		}
+		part.renameTo(zip)
+	}
+
+	private static String fetch(String url) {
+		final def connection = java.net.URI.create(url).toURL().openConnection()
+		connection.connectTimeout = 30000
+		connection.readTimeout = 30000
+		try {
+			return connection.inputStream.getText('UTF-8')
+		} finally {
+			connection.disconnect()
+		}
+	}
+
+	private static String sha256(File file) {
+		final def digest = java.security.MessageDigest.getInstance('SHA-256')
+		file.withInputStream { input ->
+			final byte[] buffer = new byte[1 << 16]
+			int n
+			while ((n = input.read(buffer)) > 0) {
+				digest.update(buffer, 0, n)
+			}
+		}
+		return digest.digest().encodeHex().toString()
+	}
+}
+
+/** Builds the jlink image for the target platform; the image is what ends up as runtime/ in the zip. */
+abstract class JlinkRuntimeTask extends DefaultTask {
+	@Input
+	abstract Property<String> getTargetPlatform()
+	@Input
+	abstract Property<String> getHostPlatform()
+	@InputFile
+	abstract RegularFileProperty getTargetJdk()
+	@InputFile
+	abstract RegularFileProperty getHostJdk()
+	@Input
+	abstract Property<String> getModules()
+	@OutputDirectory
+	abstract DirectoryProperty getImageDir()
+	@Internal
+	abstract DirectoryProperty getWorkDir()
+	@Inject
+	abstract ExecOperations getExecOperations()
+
+	@TaskAction
+	void run() {
+		final File work = workDir.get().asFile
+		final File targetJdkDir = unpack(work, 'target', targetJdk.get().asFile, hostPlatform.get().startsWith('windows'))
+		final File hostJdkDir = unpack(work, 'host', hostJdk.get().asFile, hostPlatform.get().startsWith('windows'))
+		final File image = imageDir.get().asFile
+		JlinkRuntimeTask.deleteRecursively(image.toPath())   // jlink insists on creating the folder itself
+		image.parentFile.mkdirs()
+		final String exe = hostPlatform.get().startsWith('windows') ? '.exe' : ''
+		execOperations.exec {
+			commandLine new File(hostJdkDir, "bin/jlink${exe}").path,
+					'--module-path', new File(targetJdkDir, 'jmods').path,
+					'--add-modules', modules.get(),
+					'--compress=2', '--no-header-files', '--no-man-pages',
+					'--include-locales=en,zh',   // locale data is a third of the image; the UI is Chinese/English only
+					'--output', image.path
+		}
+	}
+
+	/** Unpacks the JDK archive (cached by a marker file) and returns the top-level jdk-<version> folder. */
+	private File unpack(File work, String name, File archive, boolean windowsHost) {
+		final File marker = new File(work, "${name}.extracted")
+		if (!marker.exists() || marker.text != archive.path) {
+			final File dir = new File(work, name)
+			JlinkRuntimeTask.deleteRecursively(dir.toPath())
+			if (archive.name.endsWith('.zip')) {
+				JlinkRuntimeTask.unzip(archive, dir)
+			} else {
+				// Adoptium ships Linux / macOS JDKs as .tar.gz; Ant (bundled with Gradle) handles the format
+				final File tar = new File(dir.path + '.tar')
+				tar.delete()   // a previous attempt may have been interrupted half way
+				project.ant.gunzip(src: archive, dest: tar)
+				project.ant.untar(src: tar, dest: dir, overwrite: true)
+				tar.delete()
+			}
+			if (!windowsHost) {
+				// zip archives carry no unix modes; the jlink launcher of the host JDK must be executable
+				dir.eachDirRecurse { File d -> if (d.name == 'bin') d.listFiles().each { it.setExecutable(true, false) } }
+			}
+			marker.parentFile.mkdirs()
+			marker.text = archive.path
+		}
+		return new File(work, name).listFiles().find { it.directory }
+	}
+
+	private static void unzip(File archive, File into) {
+		final java.nio.file.FileSystem fs = java.nio.file.FileSystems.newFileSystem(archive.toPath())
+		try {
+			final java.nio.file.Path root = fs.getPath('/')
+			java.nio.file.Files.walk(root).withCloseable { stream ->
+				stream.forEach { entry ->
+					final File target = new File(into, root.relativize(entry).toString())
+					if (java.nio.file.Files.isDirectory(entry)) {
+						target.mkdirs()
+					} else {
+						target.parentFile.mkdirs()
+						java.nio.file.Files.copy(entry, target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+					}
+				}
+			}
+		} finally {
+			fs.close()
+		}
+	}
+
+	private static void deleteRecursively(java.nio.file.Path path) {
+		if (!java.nio.file.Files.exists(path)) {
+			return
+		}
+		java.nio.file.Files.walk(path).sorted(java.util.Comparator.reverseOrder()).withCloseable { stream ->
+			stream.forEach { java.nio.file.Files.delete(it) }
+		}
+	}
+}
+
+tasks.register('downloadTargetJdk', DownloadJdkTask) {
+	group = 'distribution'
+	description = 'Fetches the Temurin JDK for the bundled-runtime target platform'
+	javaMajor = project.ext.runtimeJavaMajor
+	platform = project.ext.runtimeTarget
+	archive = project.ext.jdkArchive(project.ext.runtimeTarget)
+	onlyIf { project.ext.runtimeBundled }
+}
+
+tasks.register('downloadHostJdk', DownloadJdkTask) {
+	group = 'distribution'
+	description = 'Fetches the Temurin JDK for the build machine (provides the jlink tool) unless the target is the host'
+	javaMajor = project.ext.runtimeJavaMajor
+	platform = project.ext.runtimeHostPlatform
+	archive = project.ext.jdkArchive(project.ext.runtimeHostPlatform)
+	onlyIf { project.ext.runtimeBundled && project.ext.runtimeTarget != project.ext.runtimeHostPlatform }
+}
+
+tasks.register('runtimeImage', JlinkRuntimeTask) {
+	group = 'distribution'
+	description = 'Links the trimmed Java runtime image that ships inside the release zip'
+	dependsOn tasks.named('downloadTargetJdk'), tasks.named('downloadHostJdk')
+	targetPlatform = project.ext.runtimeTarget
+	hostPlatform = project.ext.runtimeHostPlatform
+	targetJdk = project.ext.jdkArchive(project.ext.runtimeTarget)
+	hostJdk = project.ext.jdkArchive(project.ext.runtimeHostPlatform)
+	modules = project.ext.runtimeModules
+	imageDir = layout.buildDirectory.dir("runtime/${project.ext.runtimeTarget}")
+	workDir = layout.buildDirectory.dir('jdk')
+	onlyIf { project.ext.runtimeBundled }
+}
+
+// Unzip-and-run folder: GitLink.jar, launchers and (when bundled) runtime/.
+tasks.register('packageDist', Copy) {
+	group = 'distribution'
+	description = 'Assembles the unzip-and-run distribution folder'
+	dependsOn tasks.named('fatJar')
+	if (project.ext.runtimeBundled) {
+		dependsOn tasks.named('runtimeImage')
+		from(tasks.named('runtimeImage')) {
+			into 'runtime'
+		}
+	}
+	into layout.buildDirectory.dir("dist/${project.gui_name}")
+	from(tasks.named('fatJar'))
+	from('scripts') {
+		filesMatching('*.bat') {
+			filter { String line -> line + '\r' }
+		}
+	}
+	from('../LICENSE')
+	from('README.txt')
+	// always rebuild the folder from scratch: switching -PruntimeTarget must not leave files of the
+	// previous runtime behind
+	outputs.upToDateWhen { false }
+	doFirst {
+		project.delete(destinationDir)
+	}
+	doLast {
+		// normalise modes: the source tree may come from a mount with odd permissions (Windows, 0700)
+		final def runtimeBin = project.ext.runtimeBundled && !project.ext.runtimeTarget.startsWith('windows') ?
+				new File(destinationDir, 'runtime/bin') : null
+		fileTree(destinationDir).files.each { File f ->
+			f.setReadable(true, false)
+			f.setWritable(true, true)
+			f.setExecutable(f.name.endsWith('.sh') || (runtimeBin != null && f.parentFile == runtimeBin), false)
+		}
+	}
+}
+
+tasks.register('distZip', Zip) {
+	group = 'distribution'
+	description = 'Zips the unzip-and-run distribution (with the bundled runtime of -PruntimeTarget)'
+	dependsOn tasks.named('packageDist')
+	archiveBaseName = project.gui_name
+	archiveVersion = project.ext.runtimeBundled ? "${project.version}-${project.ext.runtimeTarget}" : project.version
+	archiveExtension = 'zip'
+	destinationDirectory = layout.buildDirectory.dir('distributions')
+	// archives do not inherit the source permissions by default; keep the launchers executable
+	useFileSystemPermissions()
+	from(tasks.named('packageDist')) {
+		into project.gui_name
+	}
+}
+
+// Same files without runtime/ for machines that already have Java 17+ (and for platforms we do not bundle).
+tasks.register('distZipPlain', Zip) {
+	group = 'distribution'
+	description = 'Zips the distribution without a bundled runtime (small, needs Java 17+)'
+	dependsOn tasks.named('fatJar')
+	archiveFileName = "${project.gui_name}-${project.version}.zip"
+	destinationDirectory = layout.buildDirectory.dir('distributions')
+	useFileSystemPermissions()
+	into project.gui_name
+	from(tasks.named('fatJar'))
+	from('scripts') {
+		filesMatching('*.bat') {
+			filter { String line -> line + '\r' }
+		}
+	}
+	from('../LICENSE')
+	from('README.txt')
+}
+
+tasks.named('build') {
+	dependsOn tasks.named('distZip'), tasks.named('distZipPlain')
+}

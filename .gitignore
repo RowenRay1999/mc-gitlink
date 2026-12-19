@@ -1,0 +1,27 @@
+# Gradle
+.gradle/
+build/
+out/
+runs/
+remapClasspath.txt
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.settings/
+.classpath
+.project
+bin/
+.metadata/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Never commit credentials
+*.token
+.gitlink/
+
+# Packaged releases (bundled JDK runtime) — distribute via GitHub Releases
+release/
